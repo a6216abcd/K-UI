@@ -465,7 +465,7 @@ async function parseThirdPartySubscription(content) {
     return { nodes, protocolCounts, debug };
 }
 
-let schemaReadyPromise = null;
+let schemaReady = false;
 let lastReceiptCleanup = 0;
 
 function loginThrottleKey(request) { return `${request.headers.get('CF-Connecting-IP') || 'unknown'}:${String(request.headers.get('Authorization') || '').split('.')[0].slice(0, 128)}`; }
@@ -575,13 +575,15 @@ async function initializeDbSchema(db) {
 }
 
 async function ensureDbSchema(db) {
-    if (!schemaReadyPromise) {
-        schemaReadyPromise = initializeDbSchema(db).catch(error => {
-            schemaReadyPromise = null;
-            throw error;
-        });
-    }
-    return schemaReadyPromise;
+    // Do not cache the initialization Promise across requests: with
+    // handle_cross_request_promise_resolution, a Promise created by a
+    // request that has since ended can never settle, so later requests
+    // in the same isolate awaiting it throw and return 500. Cache only
+    // a completion flag; initializeDbSchema is idempotent, so rare
+    // concurrent cold-start runs are harmless.
+    if (schemaReady) return;
+    await initializeDbSchema(db);
+    schemaReady = true;
 }
 
 async function verifyAuth(authHeader, request, db, env, context) {
