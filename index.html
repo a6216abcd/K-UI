@@ -680,7 +680,8 @@
                             <div class="flex flex-wrap items-center bg-slate-950/50 border border-slate-800/80 rounded-xl p-5 relative z-10 gap-y-4">
                                 <div class="flex items-center gap-3 mr-3 border-r border-slate-700/50 pr-4">
                                     <span class="text-slate-400 text-sm font-medium whitespace-nowrap">目标地区:</span>
-                                    <input type="text" id="slot-cfg-0" value="JP" maxlength="2" class="bg-slate-900 border border-slate-700 rounded-lg py-2 w-16 text-white font-bold text-lg uppercase text-center focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 outline-none transition-all shadow-inner" placeholder="US" />
+                                    <input type="text" id="slot-cfg-0" value="JP" maxlength="2" oninput="pcShowCountryName(this.value)" class="bg-slate-900 border border-slate-700 rounded-lg py-2 w-16 text-white font-bold text-lg uppercase text-center focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 outline-none transition-all shadow-inner" placeholder="US" />
+                                    <span id="slot-cfg-0-name" class="text-indigo-300 text-sm font-bold whitespace-nowrap">日本</span>
                                 </div>
 
                                 <div class="flex items-center gap-3 mr-4">
@@ -1829,14 +1830,18 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
             return `Bearer ${key}`;
         }
 
-        async function pcFetchCountries() {
+        const pcCountryNames = (() => { try { return new Intl.DisplayNames(['zh-Hans'], { type: 'region' }); } catch(e) { return null; } })();
+        function pcCountryName(code) { try { return pcCountryNames ? (pcCountryNames.of(String(code).toUpperCase()) || code) : code; } catch(e) { return code; } }
+        function pcShowCountryName(code) { const el = document.getElementById('slot-cfg-0-name'); if (el) el.textContent = code && code.trim().length === 2 ? pcCountryName(code.trim()) : ''; }
+        function pcPickCountry(code) { const input = document.getElementById('slot-cfg-0'); if (input) input.value = code; pcShowCountryName(code); }
+async function pcFetchCountries() {
             try {
                 const auth = await getPcAuthHeader('GET', '/api/proxy/countries');
                 const res = await fetch('/api/proxy/countries', { headers: { 'Authorization': auth } });
                 const list = await res.json();
                 const container = document.getElementById('countries-list');
                 if (!container) return;
-                container.innerHTML = list.map(c => `<span class="bg-slate-800/80 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-300 transition-colors border border-slate-700/50 px-2.5 py-1 rounded-md text-xs font-mono font-bold shadow-sm cursor-default">${pcEscapeHtml(c)}</span>`).join('');
+                container.innerHTML = list.map(item => { const code = typeof item === 'string' ? item : item.code; const count = typeof item === 'string' ? null : item.count; const dead = count === 0; const label = count === null || count === undefined ? pcEscapeHtml(code) : `${pcEscapeHtml(code)} <span class="${dead ? 'text-rose-400' : 'text-emerald-400'}">${count}</span>`; return `<span ${dead ? '' : `onclick="pcPickCountry('${pcEscapeHtml(code)}')"`} title="${pcEscapeHtml(pcCountryName(code))}${dead ? '（当前无可用节点）' : ''}" class="${dead ? 'bg-slate-900/60 text-slate-600 cursor-not-allowed' : 'bg-slate-800/80 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-300 cursor-pointer'} transition-colors border border-slate-700/50 px-2.5 py-1 rounded-md text-xs font-mono font-bold shadow-sm">${label}</span>`; }).join('');
             } catch(e) {}
         }
 
@@ -1849,7 +1854,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
                 const cfg0 = document.getElementById('slot-cfg-0');
                 const port = document.getElementById('slot-port');
                 const country = map["0"] || map.proxy?.country || 'JP';
-                if (cfg0) cfg0.value = String(country).toUpperCase();
+                if (cfg0) { cfg0.value = String(country).toUpperCase(); pcShowCountryName(cfg0.value); }
                 if (port) port.value = map["port"] || map.proxy?.port || 7920;
             } catch(e) { console.warn('[pc] loadConfig failed:', e); }
         }
