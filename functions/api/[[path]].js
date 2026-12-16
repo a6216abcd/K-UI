@@ -968,18 +968,20 @@ async function proxyLocal(method, subPath, req, env, body = null) {
             const res = await fetch('https://www.vpngate.net/api/iphone/');
             const text = await res.text();
             const lines = text.split('\n');
-            const countries = new Set();
+            const counts = {};
             for (let i = 2; i < lines.length; i++) {
                 const parts = lines[i].split(',');
                 if (parts.length > 6) {
-                    const c = parts[6];
-                    if (c && c.length === 2 && c !== 'xx' && c !== '--') countries.add(c.toUpperCase());
+                    const code = (parts[6] || '').trim().toUpperCase();
+                    if (/^[A-Z]{2}$/.test(code) && code !== 'XX') { counts[code] = (counts[code] || 0) + 1; }
                 }
             }
             const preset = ["US","JP","KR","SG","HK","TW","GB","DE","FR","NL","CA","AU","IN","VN","BR","AE","MY","TH","PH","ID","TR","ZA","IT","ES","RU","CH","SE","PL","NO","DK","FI","IE","AT","NZ","BE","PT","CZ","GR","HU","RO","BG","HR","SK","SI","LT","LV","EE","UA","RS","BA","CY","MT","IS","LU"];
-            return new Response(JSON.stringify(Array.from(new Set([...preset, ...Array.from(countries)])).sort()), { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
+            for (const code of preset) if (!(code in counts)) counts[code] = 0;
+            const list = Object.entries(counts).map(([code, count]) => ({ code, count })).sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+            return new Response(JSON.stringify(list), { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
         } catch {
-            return new Response(JSON.stringify(["US","JP","KR","SG","HK","TW"]), { headers: { 'Content-Type': 'application/json' } });
+            return new Response(JSON.stringify(["US","JP","KR","SG","HK","TW"].map(code => ({ code, count: null }))), { headers: { 'Content-Type': 'application/json' } });
         }
     }
 
