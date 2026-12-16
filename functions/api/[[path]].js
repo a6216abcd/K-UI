@@ -572,7 +572,23 @@ async function initializeDbSchema(db) {
         `CREATE TABLE IF NOT EXISTS third_party_nodes (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, name TEXT, protocol TEXT NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL, uuid TEXT, password TEXT, sni TEXT, public_key TEXT, short_id TEXT, flow TEXT, network TEXT, host TEXT, path TEXT, extra TEXT, enable INTEGER DEFAULT 1, created_at INTEGER, FOREIGN KEY(subscription_id) REFERENCES third_party_subscriptions(id) ON DELETE CASCADE)`
     ];
     for (let query of tpsQueries) { try { await db.prepare(query).run(); } catch (e) {} }
+
+    // Indexes for the hot agent paths (report/config/subscription).
+    // Without them every lookup scans the whole table and D1 counts
+    // each scanned row against rows_read.
+    const indexQueries = [
+        `CREATE INDEX IF NOT EXISTS idx_nodes_vps_ip ON nodes(vps_ip)`,
+        `CREATE INDEX IF NOT EXISTS idx_nodes_username ON nodes(username)`,
+        `CREATE INDEX IF NOT EXISTS idx_report_receipts_created ON report_receipts(created_at)`,
+        `CREATE INDEX IF NOT EXISTS idx_auth_replays_expires ON auth_replays(expires_at)`,
+        `CREATE INDEX IF NOT EXISTS idx_servers_alert_last_report ON servers(alert_sent, last_report)`,
+        `CREATE INDEX IF NOT EXISTS idx_proxy_ctrl_last_seen ON proxy_ctrl_servers(last_seen)`,
+        `CREATE INDEX IF NOT EXISTS idx_tpn_subscription ON third_party_nodes(subscription_id)`
+    ];
+    for (let query of indexQueries) { try { await db.prepare(query).run(); } catch (e) {} }
 }
+
+const SCHEMA_VERSION = '2026-12-16.1';
 
 async function ensureDbSchema(db) {
     // Do not cache the initialization Promise across requests: with
@@ -582,7 +598,21 @@ async function ensureDbSchema(db) {
     // a completion flag; initializeDbSchema is idempotent, so rare
     // concurrent cold-start runs are harmless.
     if (schemaReady) return;
+    // initializeDbSchema runs ~50 DDL/probe statements. Pages isolates
+    // churn fast at low traffic, so running it on every cold start was
+    // burning most of the D1 daily rows_read quota (5.37M on
+    // 2026-12-15). Gate it behind a version marker row: a cold start
+    // now costs one indexed SELECT, and the full init only runs when
+    // the schema version changes. Bump SCHEMA_VERSION whenever
+    // initializeDbSchema gains new tables/columns/indexes.
+    try {
+        const marker = await db.prepare("SELECT val FROM sys_config WHERE key = 'schema_version'").first();
+        if (marker && marker.val === SCHEMA_VERSION) { schemaReady = true; return; }
+    } catch (e) { /* sys_config missing on a fresh DB: fall through to full init */ }
     await initializeDbSchema(db);
+    try {
+        await db.prepare("INSERT INTO sys_config (key, val, ts) VALUES ('schema_version', ?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val, ts = excluded.ts").bind(SCHEMA_VERSION, Date.now()).run();
+    } catch (e) {}
     schemaReady = true;
 }
 
