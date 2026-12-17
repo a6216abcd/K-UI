@@ -465,7 +465,7 @@ async function parseThirdPartySubscription(content) {
     return { nodes, protocolCounts, debug };
 }
 
-let schemaReadyPromise = null;
+let schemaReady = false;
 let lastReceiptCleanup = 0;
 
 function loginThrottleKey(request) { return `${request.headers.get('CF-Connecting-IP') || 'unknown'}:${String(request.headers.get('Authorization') || '').split('.')[0].slice(0, 128)}`; }
@@ -572,16 +572,48 @@ async function initializeDbSchema(db) {
         `CREATE TABLE IF NOT EXISTS third_party_nodes (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, name TEXT, protocol TEXT NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL, uuid TEXT, password TEXT, sni TEXT, public_key TEXT, short_id TEXT, flow TEXT, network TEXT, host TEXT, path TEXT, extra TEXT, enable INTEGER DEFAULT 1, created_at INTEGER, FOREIGN KEY(subscription_id) REFERENCES third_party_subscriptions(id) ON DELETE CASCADE)`
     ];
     for (let query of tpsQueries) { try { await db.prepare(query).run(); } catch (e) {} }
+
+    // Indexes for the hot agent paths (report/config/subscription).
+    // Without them every lookup scans the whole table and D1 counts
+    // each scanned row against rows_read.
+    const indexQueries = [
+        `CREATE INDEX IF NOT EXISTS idx_nodes_vps_ip ON nodes(vps_ip)`,
+        `CREATE INDEX IF NOT EXISTS idx_nodes_username ON nodes(username)`,
+        `CREATE INDEX IF NOT EXISTS idx_report_receipts_created ON report_receipts(created_at)`,
+        `CREATE INDEX IF NOT EXISTS idx_auth_replays_expires ON auth_replays(expires_at)`,
+        `CREATE INDEX IF NOT EXISTS idx_servers_alert_last_report ON servers(alert_sent, last_report)`,
+        `CREATE INDEX IF NOT EXISTS idx_proxy_ctrl_last_seen ON proxy_ctrl_servers(last_seen)`,
+        `CREATE INDEX IF NOT EXISTS idx_tpn_subscription ON third_party_nodes(subscription_id)`
+    ];
+    for (let query of indexQueries) { try { await db.prepare(query).run(); } catch (e) {} }
 }
 
+const SCHEMA_VERSION = '2026-12-16.1';
+
 async function ensureDbSchema(db) {
-    if (!schemaReadyPromise) {
-        schemaReadyPromise = initializeDbSchema(db).catch(error => {
-            schemaReadyPromise = null;
-            throw error;
-        });
-    }
-    return schemaReadyPromise;
+    // Do not cache the initialization Promise across requests: with
+    // handle_cross_request_promise_resolution, a Promise created by a
+    // request that has since ended can never settle, so later requests
+    // in the same isolate awaiting it throw and return 500. Cache only
+    // a completion flag; initializeDbSchema is idempotent, so rare
+    // concurrent cold-start runs are harmless.
+    if (schemaReady) return;
+    // initializeDbSchema runs ~50 DDL/probe statements. Pages isolates
+    // churn fast at low traffic, so running it on every cold start was
+    // burning most of the D1 daily rows_read quota (5.37M on
+    // 2026-12-15). Gate it behind a version marker row: a cold start
+    // now costs one indexed SELECT, and the full init only runs when
+    // the schema version changes. Bump SCHEMA_VERSION whenever
+    // initializeDbSchema gains new tables/columns/indexes.
+    try {
+        const marker = await db.prepare("SELECT val FROM sys_config WHERE key = 'schema_version'").first();
+        if (marker && marker.val === SCHEMA_VERSION) { schemaReady = true; return; }
+    } catch (e) { /* sys_config missing on a fresh DB: fall through to full init */ }
+    await initializeDbSchema(db);
+    try {
+        await db.prepare("INSERT INTO sys_config (key, val, ts) VALUES ('schema_version', ?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val, ts = excluded.ts").bind(SCHEMA_VERSION, Date.now()).run();
+    } catch (e) {}
+    schemaReady = true;
 }
 
 async function verifyAuth(authHeader, request, db, env, context) {
@@ -936,18 +968,20 @@ async function proxyLocal(method, subPath, req, env, body = null) {
             const res = await fetch('https://www.vpngate.net/api/iphone/');
             const text = await res.text();
             const lines = text.split('\n');
-            const countries = new Set();
+            const counts = {};
             for (let i = 2; i < lines.length; i++) {
                 const parts = lines[i].split(',');
                 if (parts.length > 6) {
-                    const c = parts[6];
-                    if (c && c.length === 2 && c !== 'xx' && c !== '--') countries.add(c.toUpperCase());
+                    const code = (parts[6] || '').trim().toUpperCase();
+                    if (/^[A-Z]{2}$/.test(code) && code !== 'XX') { counts[code] = (counts[code] || 0) + 1; }
                 }
             }
             const preset = ["US","JP","KR","SG","HK","TW","GB","DE","FR","NL","CA","AU","IN","VN","BR","AE","MY","TH","PH","ID","TR","ZA","IT","ES","RU","CH","SE","PL","NO","DK","FI","IE","AT","NZ","BE","PT","CZ","GR","HU","RO","BG","HR","SK","SI","LT","LV","EE","UA","RS","BA","CY","MT","IS","LU"];
-            return new Response(JSON.stringify(Array.from(new Set([...preset, ...Array.from(countries)])).sort()), { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
+            for (const code of preset) if (!(code in counts)) counts[code] = 0;
+            const list = Object.entries(counts).map(([code, count]) => ({ code, count })).sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+            return new Response(JSON.stringify(list), { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
         } catch {
-            return new Response(JSON.stringify(["US","JP","KR","SG","HK","TW"]), { headers: { 'Content-Type': 'application/json' } });
+            return new Response(JSON.stringify(["US","JP","KR","SG","HK","TW"].map(code => ({ code, count: null }))), { headers: { 'Content-Type': 'application/json' } });
         }
     }
 
